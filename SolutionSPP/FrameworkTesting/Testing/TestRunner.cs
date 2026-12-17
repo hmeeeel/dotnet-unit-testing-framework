@@ -58,6 +58,55 @@ namespace FrameworkTesting.Testing
             return allResults;
         }
 
+
+
+        public async Task<List<TestClassResult>> RunAllWithPoolAsync(
+            Assembly assembly,
+            Action<Action, string> enqueueToPool)
+        {
+            _totalPassed = _totalFailed = _totalSkipped = _totalErrors = 0;
+
+            var testClasses = DiscoverClasses(assembly);
+
+            SafeWriteLine($"  [DynPool] Запуск тестов из: {assembly.GetName().Name}");
+            SafeWriteLine($"  [DynPool] Найдено классов: {testClasses.Count}");
+
+            var allResults = new List<TestClassResult>();
+
+            // Для каждого класса создаём TCS и отправляем работу в пул
+            var tcsList = testClasses.Select(cls =>
+            {
+                var tcs = new TaskCompletionSource<TestClassResult>(
+                    TaskCreationOptions.RunContinuationsAsynchronously);
+
+                // enqueueToPool принимает Action - выполняется внутри Thread рабочего потока
+                enqueueToPool(() =>
+                {
+                    try
+                    {
+                        // Синхронно ждём результата async-метода внутри потока пула
+                        var result = RunClassAsync(cls).GetAwaiter().GetResult();
+                        tcs.SetResult(result);
+                    }
+                    catch (Exception ex)
+                    {
+                        tcs.SetException(ex);
+                    }
+                }, cls.Name);
+
+                return tcs.Task;
+            }).ToList();
+
+            var results = await Task.WhenAll(tcsList);
+
+            foreach (var r in results)
+                lock (allResults)
+                    allResults.Add(r);
+
+            PrintSummary(allResults);
+            return allResults;
+        }
+
         public async Task<TestClassResult> RunClassAsync(Type testClass)
         {
             var classAttr     = testClass.GetCustomAttribute<TestClassAttribute>()!;
