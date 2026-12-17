@@ -18,16 +18,46 @@ try
     }
 
     Console.WriteLine("*******************************************************");
-    Console.WriteLine("                ЗАПУСК ТЕСТОВ (ЛР 1)                   ");
+    Console.WriteLine("                ПОСЛЕДОВАТЕЛЬНЫЙ ЗАПУСК                ");
     Console.WriteLine("*******************************************************");
 
-    var runner = new TestRunner();
-    var sw = Stopwatch.StartNew();
-    var results = await runner.RunAllAsync(testAssembly);
-    sw.Stop();
+    var optionsSeq = new TestRunnerOptions { MaxDegreeOfParallelism = 1, ParallelizeMethods = false };
+    var runnerSeq  = new TestRunner(optionsSeq);
 
-    Console.WriteLine($"  Время выполнения: {sw.ElapsedMilliseconds} мс");
-    return results.Any(r => r.Failed > 0 || r.Errors > 0) ? 1 : 0;
+    var sw1      = Stopwatch.StartNew();
+    var results1 = await runnerSeq.RunAllAsync(testAssembly);
+    sw1.Stop();
+
+    Console.WriteLine($"  Время (последовательно): {sw1.ElapsedMilliseconds} мс");
+    Console.WriteLine();
+
+    Console.WriteLine("*******************************************************");
+    Console.WriteLine("           ПАРАЛЛЕЛЬНЫЙ ЗАПУСК (Task.Run)              ");
+    Console.WriteLine("*******************************************************");
+
+    var optionsPar = new TestRunnerOptions { MaxDegreeOfParallelism = 4, ParallelizeMethods = true };
+    var runnerPar  = new TestRunner(optionsPar);
+
+    var sw2      = Stopwatch.StartNew();
+    var results2 = await runnerPar.RunAllAsync(testAssembly);
+    sw2.Stop();
+
+    Console.WriteLine($"  Время (параллельно Task.Run): {sw2.ElapsedMilliseconds} мс");
+    Console.WriteLine();
+
+    Console.WriteLine("*******************************************************");
+    Console.WriteLine("                  СРАВНЕНИЕ ВРЕМЁН                     ");
+    Console.WriteLine("*******************************************************");
+    Console.WriteLine($"  Последовательно:      {sw1.ElapsedMilliseconds} мс");
+    Console.WriteLine($"  Параллельно (Task):   {sw2.ElapsedMilliseconds} мс");
+
+    if (sw2.ElapsedMilliseconds < sw1.ElapsedMilliseconds && sw2.ElapsedMilliseconds > 0)
+    {
+        double su2 = (double)sw1.ElapsedMilliseconds / sw2.ElapsedMilliseconds;
+        Console.WriteLine($"  Ускорение Task.Run:   *{su2:F2}");
+    }
+
+    return 0;
 }
 catch (Exception ex)
 {

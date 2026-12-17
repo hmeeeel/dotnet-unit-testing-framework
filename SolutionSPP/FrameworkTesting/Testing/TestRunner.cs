@@ -8,15 +8,26 @@ namespace FrameworkTesting.Testing
     public class TestRunner
     {
         private readonly TextWriter _output;
+        private readonly TestRunnerOptions _options;
+        private readonly object _outputLock = new();
 
         private int _totalPassed;
         private int _totalFailed;
         private int _totalSkipped;
         private int _totalErrors;
 
-        public TestRunner()
+        public TestRunner() : this(new TestRunnerOptions()) { }
+
+        public TestRunner(TestRunnerOptions? options)
         {
-            _output = Console.Out;
+            _output  = Console.Out;
+            _options = options ?? new TestRunnerOptions();
+        }
+
+        private void SafeWriteLine(string text)
+        {
+            lock (_outputLock)
+                _output.WriteLine($"[T{Environment.CurrentManagedThreadId:D2}] {text}");
         }
 
         public async Task<List<TestClassResult>> RunAllAsync(Assembly assembly)
@@ -25,17 +36,24 @@ namespace FrameworkTesting.Testing
 
             var testClasses = DiscoverClasses(assembly);
 
-            _output.WriteLine($"  Запуск тестов из: {assembly.GetName().Name}");
-            _output.WriteLine($"  Найдено классов: {testClasses.Count}");
+            SafeWriteLine($"  Запуск тестов из: {assembly.GetName().Name}");
+            SafeWriteLine($"  Найдено классов: {testClasses.Count}");
 
             var allResults = new List<TestClassResult>();
+            using var semaphore = new SemaphoreSlim(_options.MaxDegreeOfParallelism);
 
-            foreach (var cls in testClasses)
+            var tasks = testClasses.Select(cls => Task.Run(async () =>
             {
-                var classResult = await RunClassAsync(cls);
-                allResults.Add(classResult);
-            }
+                await semaphore.WaitAsync();
+                try
+                {
+                    var classResult = await RunClassAsync(cls);
+                    lock (allResults) allResults.Add(classResult);
+                }
+                finally { semaphore.Release(); }
+            })).ToList();
 
+            await Task.WhenAll(tasks);
             PrintSummary(allResults);
             return allResults;
         }
@@ -46,7 +64,7 @@ namespace FrameworkTesting.Testing
             var categoryLabel = classAttr.Category is not null ? $" [{classAttr.Category}]" : "";
             var classResult   = new TestClassResult { ClassName = testClass.Name };
 
-            _output.WriteLine($"  {testClass.Name}{categoryLabel}");
+            SafeWriteLine($"  {testClass.Name}{categoryLabel}");
 
             bool isShared      = testClass.GetCustomAttribute<SharedContextAttribute>() is not null;
             var setupMethod    = FindMethodWithAttribute<TestSetupAttribute>(testClass);
@@ -58,15 +76,20 @@ namespace FrameworkTesting.Testing
                 .ToList();
 
             object? sharedContext = isShared ? CreateInstance(testClass) : null;
+            bool parallelMethods  = _options.ParallelizeMethods && !isShared;
 
             var classWatch = Stopwatch.StartNew();
-            await RunMethodsSequentialAsync(testClass, testMethods, isShared, sharedContext,
-                                            setupMethod, teardownMethod, classResult);
+            if (parallelMethods)
+                await RunMethodsParallelAsync(testClass, testMethods,
+                                              setupMethod, teardownMethod, classResult);
+            else
+                await RunMethodsSequentialAsync(testClass, testMethods, isShared, sharedContext,
+                                                setupMethod, teardownMethod, classResult);
             classWatch.Stop();
             classResult.Duration = classWatch.Elapsed;
 
-            _output.WriteLine($"   {classResult}");
-            _output.WriteLine(string.Empty);
+            SafeWriteLine($"   {classResult}");
+            SafeWriteLine(string.Empty);
             return classResult;
         }
 
@@ -97,7 +120,7 @@ namespace FrameworkTesting.Testing
                             instance, method, row.Values, dn, setupMethod, teardownMethod);
                         classResult.Results.Add(result);
                         IncrementCounter(result.Status);
-                        _output.WriteLine($"   {result}");
+                        SafeWriteLine($"   {result}");
                     }
                 }
                 else
@@ -113,9 +136,80 @@ namespace FrameworkTesting.Testing
                     var result = await RunTestMethodAsync(instance, method, setupMethod, teardownMethod);
                     classResult.Results.Add(result);
                     IncrementCounter(result.Status);
-                    _output.WriteLine($"   {result}");
+                    SafeWriteLine($"   {result}");
                 }
             }
+        }
+
+        private async Task RunMethodsParallelAsync(
+            Type testClass, List<MethodInfo> testMethods,
+            MethodInfo? setupMethod, MethodInfo? teardownMethod,
+            TestClassResult classResult)
+        {
+            using var semaphore   = new SemaphoreSlim(_options.MaxDegreeOfParallelism);
+            var methodResults = new List<TestMethodResult>();
+            var tasks         = new List<Task>();
+
+            foreach (var method in testMethods)
+            {
+                var dataRows = method.GetCustomAttributes<DataRowAttribute>().ToList();
+
+                if (dataRows.Count > 0)
+                {
+                    foreach (var row in dataRows)
+                    {
+                        var cr = row; var cm = method;
+                        tasks.Add(Task.Run(async () =>
+                        {
+                            await semaphore.WaitAsync();
+                            try
+                            {
+                                object? inst = CreateInstance(testClass);
+                                if (inst is null)
+                                {
+                                    var e = CreateInstanceErrorResult(testClass.Name, cm.Name);
+                                    lock (methodResults) methodResults.Add(e);
+                                    IncrementCounter(e.Status); return;
+                                }
+                                var dn = cr.DisplayName
+                                    ?? BuildParameterizedDisplayName(cm, cr.Values);
+                                var r = await RunParameterizedTestAsync(
+                                    inst, cm, cr.Values, dn, setupMethod, teardownMethod);
+                                lock (methodResults) methodResults.Add(r);
+                                IncrementCounter(r.Status);
+                                SafeWriteLine($"   {r}");
+                            }
+                            finally { semaphore.Release(); }
+                        }));
+                    }
+                }
+                else
+                {
+                    var cm = method;
+                    tasks.Add(Task.Run(async () =>
+                    {
+                        await semaphore.WaitAsync();
+                        try
+                        {
+                            object? inst = CreateInstance(testClass);
+                            if (inst is null)
+                            {
+                                var e = CreateInstanceErrorResult(testClass.Name, cm.Name);
+                                lock (methodResults) methodResults.Add(e);
+                                IncrementCounter(e.Status); return;
+                            }
+                            var r = await RunTestMethodAsync(inst, cm, setupMethod, teardownMethod);
+                            lock (methodResults) methodResults.Add(r);
+                            IncrementCounter(r.Status);
+                            SafeWriteLine($"   {r}");
+                        }
+                        finally { semaphore.Release(); }
+                    }));
+                }
+            }
+
+            await Task.WhenAll(tasks);
+            classResult.Results.AddRange(methodResults);
         }
 
         private async Task<TestMethodResult> RunTestMethodAsync(
@@ -125,6 +219,7 @@ namespace FrameworkTesting.Testing
             var methodAttr     = method.GetCustomAttribute<TestMethodAttribute>()!;
             var ignoreAttr     = method.GetCustomAttribute<IgnoreAttribute>();
             var expectedExAttr = method.GetCustomAttribute<ExpectedExceptionAttribute>();
+            var timeoutAttr    = method.GetCustomAttribute<TimeoutAttribute>();
             var displayName    = methodAttr.DisplayName ?? method.Name;
             var startTime      = DateTime.UtcNow;
 
@@ -142,13 +237,14 @@ namespace FrameworkTesting.Testing
                     $"Setup упал: {ex.InnerException?.Message ?? ex.Message}");
             }
 
-            var result = await ExecuteMethodAsync(instance, method, null, displayName, startTime, expectedExAttr);
+            var result = await RunWithOptionalTimeoutAsync(
+                instance, method, null, displayName, startTime, expectedExAttr, timeoutAttr);
 
             try { if (teardownMethod is not null) await InvokeAsync(instance, teardownMethod, null); }
             catch (Exception ex)
             {
-                _output.WriteLine($"   Teardown упал для {method.Name}: " +
-                                  $"{ex.InnerException?.Message ?? ex.Message}");
+                SafeWriteLine($"   Teardown упал для {method.Name}: " +
+                              $"{ex.InnerException?.Message ?? ex.Message}");
             }
 
             return result;
@@ -160,6 +256,7 @@ namespace FrameworkTesting.Testing
         {
             var ignoreAttr     = method.GetCustomAttribute<IgnoreAttribute>();
             var expectedExAttr = method.GetCustomAttribute<ExpectedExceptionAttribute>();
+            var timeoutAttr    = method.GetCustomAttribute<TimeoutAttribute>();
             var startTime      = DateTime.UtcNow;
 
             if (ignoreAttr is not null)
@@ -176,27 +273,62 @@ namespace FrameworkTesting.Testing
                     $"Setup упал: {ex.InnerException?.Message ?? ex.Message}");
             }
 
-            var result = await ExecuteMethodAsync(instance, method, args, displayName, startTime, expectedExAttr);
+            var result = await RunWithOptionalTimeoutAsync(
+                instance, method, args, displayName, startTime, expectedExAttr, timeoutAttr);
 
             try { if (teardownMethod is not null) await InvokeAsync(instance, teardownMethod, null); }
             catch (Exception ex)
             {
-                _output.WriteLine($"   Teardown упал для {method.Name}: " +
-                                  $"{ex.InnerException?.Message ?? ex.Message}");
+                SafeWriteLine($"   Teardown упал для {method.Name}: " +
+                              $"{ex.InnerException?.Message ?? ex.Message}");
             }
 
             return result;
         }
 
-        private static async Task<TestMethodResult> ExecuteMethodAsync(
+        private async Task<TestMethodResult> RunWithOptionalTimeoutAsync(
             object instance, MethodInfo method, object?[]? args,
             string displayName, DateTime startTime,
-            ExpectedExceptionAttribute? expectedExAttr)
+            ExpectedExceptionAttribute? expectedExAttr, TimeoutAttribute? timeoutAttr)
         {
-            try { await InvokeAsync(instance, method, args); }
-            catch (Exception rawEx)
+            if (timeoutAttr is not null)
             {
-                return HandleTestException(rawEx, instance, method, displayName, startTime, expectedExAttr);
+                using var cts   = new CancellationTokenSource(timeoutAttr.Milliseconds);
+                CancellationToken token = cts.Token;
+
+                Task testTask = Task.Run(async () =>
+                {
+                    token.ThrowIfCancellationRequested();
+                    await InvokeAsync(instance, method, args, token);
+                }, token);
+
+                try
+                {
+                    await testTask.WaitAsync(token);
+                }
+                catch (OperationCanceledException) when (cts.IsCancellationRequested)
+                {
+                    _ = testTask.ContinueWith(
+                        static t => { _ = t.Exception; },
+                        TaskContinuationOptions.OnlyOnFaulted);
+
+                    return FailedResult(instance, method, displayName, startTime,
+                        $"Тест превысил лимит времени: {timeoutAttr.Milliseconds}мс");
+                }
+                catch (Exception rawEx)
+                {
+                    return HandleTestException(rawEx, instance, method,
+                                               displayName, startTime, expectedExAttr);
+                }
+            }
+            else
+            {
+                try { await InvokeAsync(instance, method, args); }
+                catch (Exception rawEx)
+                {
+                    return HandleTestException(rawEx, instance, method,
+                                               displayName, startTime, expectedExAttr);
+                }
             }
 
             if (expectedExAttr is not null)
@@ -277,10 +409,10 @@ namespace FrameworkTesting.Testing
         {
             switch (status)
             {
-                case TestStatus.Passed:  _totalPassed++;  break;
-                case TestStatus.Failed:  _totalFailed++;  break;
-                case TestStatus.Skipped: _totalSkipped++; break;
-                case TestStatus.Error:   _totalErrors++;  break;
+                case TestStatus.Passed:  Interlocked.Increment(ref _totalPassed);  break;
+                case TestStatus.Failed:  Interlocked.Increment(ref _totalFailed);  break;
+                case TestStatus.Skipped: Interlocked.Increment(ref _totalSkipped); break;
+                case TestStatus.Error:   Interlocked.Increment(ref _totalErrors);  break;
             }
         }
 
@@ -295,8 +427,22 @@ namespace FrameworkTesting.Testing
             type.GetMethods(BindingFlags.Public | BindingFlags.Instance)
                 .FirstOrDefault(m => m.GetCustomAttribute<TAttr>() is not null);
 
-        private static async Task InvokeAsync(object instance, MethodInfo method, object?[]? args)
+        private static async Task InvokeAsync(
+            object instance, MethodInfo method, object?[]? args,
+            CancellationToken cancellationToken = default)
         {
+            var parameters = method.GetParameters();
+
+            if (parameters.Length > 0 &&
+                parameters[^1].ParameterType == typeof(CancellationToken))
+            {
+                int originalLength  = args?.Length ?? 0;
+                var extendedArgs    = new object?[originalLength + 1];
+                if (args is not null) Array.Copy(args, extendedArgs, originalLength);
+                extendedArgs[^1] = cancellationToken;
+                args = extendedArgs;
+            }
+
             var result = method.Invoke(instance, args);
             if (result is Task task) await task;
         }
@@ -347,13 +493,13 @@ namespace FrameworkTesting.Testing
             int total     = _totalPassed + _totalFailed + _totalSkipped + _totalErrors;
             var totalTime = TimeSpan.FromTicks(allResults.Sum(r => r.Duration.Ticks));
 
-            _output.WriteLine("  ИТОГИ:");
-            _output.WriteLine($"  Всего:     {total}");
-            _output.WriteLine($"  Прошло:    {_totalPassed}");
-            _output.WriteLine($"  Упало:     {_totalFailed}");
-            _output.WriteLine($"  Пропущено: {_totalSkipped}");
-            _output.WriteLine($"  Ошибки:    {_totalErrors}");
-            _output.WriteLine($"  Время:     {TestMethodResult.FormatMs(totalTime)}");
+            SafeWriteLine("  ИТОГИ:");
+            SafeWriteLine($"  Всего:     {total}");
+            SafeWriteLine($"  Прошло:    {_totalPassed}");
+            SafeWriteLine($"  Упало:     {_totalFailed}");
+            SafeWriteLine($"  Пропущено: {_totalSkipped}");
+            SafeWriteLine($"  Ошибки:    {_totalErrors}");
+            SafeWriteLine($"  Время:     {TestMethodResult.FormatMs(totalTime)}");
         }
     }
 }
